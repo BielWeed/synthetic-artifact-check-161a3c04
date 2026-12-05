@@ -1,0 +1,73 @@
+# Standalone workflow: only synthetic bytes; run manually on a standard runner.
+name: Synthetic artifact round trip
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  round-trip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+      - run: /usr/bin/time -v node fixture.mjs
+
+      - name: Upload index
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ensaio-frota-${{ github.sha }}-run${{ github.run_id }}-t1
+          path: ${{ runner.temp }}/synthetic-transport/indice
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload first segment
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ensaio-frota-${{ github.sha }}-run${{ github.run_id }}-t1-logs-001
+          path: ${{ runner.temp }}/synthetic-transport/logs-001
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Observe the incomplete set before the last upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prefix="ensaio-frota-$GITHUB_SHA-run$GITHUB_RUN_ID-t1"
+          snapshot=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '{total_count, artifacts: [.artifacts[] | {id, name, size_in_bytes, expired, expires_at, workflow_run}]}')
+          jq -e --arg prefix "$prefix" '
+            .total_count == 2 and ([.artifacts[].name] | sort) == [$prefix, ($prefix + "-logs-001")]
+          ' <<< "$snapshot" > /dev/null
+          echo "PARTIAL_SNAPSHOT=$(jq -c . <<< "$snapshot")"
+
+      - name: Upload final segment
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ensaio-frota-${{ github.sha }}-run${{ github.run_id }}-t1-logs-002
+          path: ${{ runner.temp }}/synthetic-transport/logs-002
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Check real archive sizes and Linux download layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prefix="ensaio-frota-$GITHUB_SHA-run$GITHUB_RUN_ID-t1"
+          snapshot=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '{total_count, artifacts: [.artifacts[] | {id, name, size_in_bytes, expired, expires_at, workflow_run}]}')
+          jq -e --arg prefix "$prefix" '
+            .total_count == 3
+            and ([.artifacts[].name] | sort) == [$prefix, ($prefix + "-logs-001"), ($prefix + "-logs-002")]
+            and all(.artifacts[]; .size_in_bytes > 0 and .size_in_bytes <= 268435456)
+          ' <<< "$snapshot" > /dev/null
+          echo "COMPLETE_SNAPSHOT=$(jq -c . <<< "$snapshot")"
+          /usr/bin/time -v gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$prefix-logs-002" --dir "$RUNNER_TEMP/download-linux"
+          test "$(find "$RUNNER_TEMP/download-linux/logs" -type f -name '*.log' | wc -l)" -eq 432
